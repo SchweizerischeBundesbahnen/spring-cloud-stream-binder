@@ -21,14 +21,14 @@ public class TestTracingConfiguration {
     }
 
     @Bean
-    public OpenTelemetry openTelemetry() {
+    public OpenTelemetry openTelemetry(SdkTracerProvider tracerProvider) {
         ContextPropagators propagators = ContextPropagators.create(
                 TextMapPropagator.composite(
                         W3CTraceContextPropagator.getInstance(), W3CBaggagePropagator.getInstance()
                 )
         );
         return OpenTelemetrySdk.builder()
-                .setTracerProvider(SdkTracerProvider.builder().build())
+                .setTracerProvider(tracerProvider)
                 .setMeterProvider(SdkMeterProvider.builder().build())
                 .setLoggerProvider(SdkLoggerProvider.builder().build())
                 .setPropagators(propagators)
