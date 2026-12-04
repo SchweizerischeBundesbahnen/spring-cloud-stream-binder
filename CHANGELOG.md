@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [10.2.0] - 2026-12-04
+
+### Changed
+- Updated Spring Boot from 4.1.2 to 4.2.0 and Spring Cloud from 2025.1.4 to 2026.0.0.
+- Updated spring-boot-starter-solace-client-config from 3.1.5 to 3.2.0.
+
 ## [10.1.0] - 2026-11-09
 
 ### Added
