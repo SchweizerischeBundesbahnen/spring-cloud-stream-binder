@@ -313,6 +313,11 @@ public class FlowXMLMessageListener implements XMLMessageListener {
                     }
                 }
             } catch (Exception e) {
+                boolean interruptedWhileStopping = e instanceof InterruptedException && !running;
+                if (interruptedWhileStopping) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
                 log.error("Error was not properly handled in JCSMPInboundQueueMessageProducer", e);
             }
         }
