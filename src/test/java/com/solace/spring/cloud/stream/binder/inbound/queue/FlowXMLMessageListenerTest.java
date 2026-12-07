@@ -1,5 +1,9 @@
 package com.solace.spring.cloud.stream.binder.inbound.queue;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.solacesystems.jcsmp.BytesXMLMessage;
 import com.solacesystems.jcsmp.JCSMPFactory;
 import com.solacesystems.jcsmp.SDTException;
@@ -8,6 +12,7 @@ import com.solacesystems.jcsmp.Topic;
 import com.solacesystems.jcsmp.XMLMessage;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
+import org.slf4j.LoggerFactory;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -709,6 +714,64 @@ class FlowXMLMessageListenerTest {
         } finally {
             listener.stopReceiverThreads();
         }
+    }
+
+    @Test
+    void anInterruptOfTheWatchdog_whileTheListenerRuns_endsTheWatchdog() {
+        FlowXMLMessageListener listener = new FlowXMLMessageListener();
+        String threadNamePrefix = "interrupted-watchdog-ends";
+        try {
+            listener.startReceiverThreads(1, threadNamePrefix, message -> {
+            }, 60000);
+            Thread watchdog = sleepingWatchdogOf(threadNamePrefix);
+
+            watchdog.interrupt();
+
+            await().atMost(5, TimeUnit.SECONDS).until(() -> !watchdog.isAlive());
+        } finally {
+            listener.stopReceiverThreads();
+        }
+    }
+
+    @Test
+    void anInterruptOfTheWatchdog_logsNoError() {
+        FlowXMLMessageListener listener = new FlowXMLMessageListener();
+        String threadNamePrefix = "interrupted-watchdog-logs";
+        Logger listenerLogger = (Logger) LoggerFactory.getLogger(FlowXMLMessageListener.class);
+        Level configuredLevel = listenerLogger.getLevel();
+        ListAppender<ILoggingEvent> listenerLog = new ListAppender<>();
+        // the other tests of this class log through the same logger from their own threads while this one reads
+        listenerLog.list = new CopyOnWriteArrayList<>();
+        listenerLog.start();
+        listenerLogger.addAppender(listenerLog);
+        listenerLogger.setLevel(Level.ERROR);
+        try {
+            listener.startReceiverThreads(1, threadNamePrefix, message -> {
+            }, 60000);
+            Thread watchdog = sleepingWatchdogOf(threadNamePrefix);
+
+            watchdog.interrupt();
+            listener.stopReceiverThreads();
+
+            assertThat(listenerLog.list)
+                    .filteredOn(event -> event.getThreadName().equals(watchdog.getName()))
+                    .filteredOn(event -> event.getLevel() == Level.ERROR)
+                    .isEmpty();
+        } finally {
+            listenerLogger.detachAppender(listenerLog);
+            listenerLogger.setLevel(configuredLevel);
+            listener.stopReceiverThreads();
+        }
+    }
+
+    private static Thread sleepingWatchdogOf(String threadNamePrefix) {
+        String watchdogName = threadNamePrefix + "-watchdog";
+        Thread watchdog = Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().equals(watchdogName))
+                .findFirst()
+                .orElseThrow();
+        await().atMost(5, TimeUnit.SECONDS).until(() -> watchdog.getState() == Thread.State.TIMED_WAITING);
+        return watchdog;
     }
 
     private static void stopWhileInterrupted(FlowXMLMessageListener listener) {

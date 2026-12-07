@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- RCSPF-179519: A consumer binding whose watchdog did not stop within five seconds and was interrupted logged that interrupt as an ERROR `sleep interrupted`. The interrupt now ends the watchdog without an ERROR; the WARN that names the interrupted thread remains.
+
 ## [10.2.0] - 2026-12-04
 
 ### Changed

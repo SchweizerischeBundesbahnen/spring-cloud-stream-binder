@@ -275,6 +275,9 @@ public class FlowXMLMessageListener implements XMLMessageListener {
                 // Ensure sleep time is at least 10ms to avoid IllegalArgumentException and excessive CPU usage if watchdogTimeoutMs is small/zero
                 long sleepTime = Math.max(10, Math.min(watchdogTimeoutMs, 1000));
                 Thread.sleep(sleepTime);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
             } catch (Throwable e) { // Catch Throwable because spring sometimes catches Throwable
                 log.error(e.getMessage(), e);
             }
