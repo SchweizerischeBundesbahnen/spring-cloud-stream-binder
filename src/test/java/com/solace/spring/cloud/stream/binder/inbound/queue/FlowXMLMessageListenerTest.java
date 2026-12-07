@@ -11,6 +11,7 @@ import com.solacesystems.jcsmp.SDTMap;
 import com.solacesystems.jcsmp.Topic;
 import com.solacesystems.jcsmp.XMLMessage;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.mockito.Mockito;
 import org.slf4j.LoggerFactory;
 
@@ -36,6 +37,7 @@ import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.*;
 
 class FlowXMLMessageListenerTest {
+    private static final String LISTENER_LOGGER = "the logger of FlowXMLMessageListener";
 
     @Test
     void testStartReceiverThreads_StartsSpecifiedNumberOfThreads() throws InterruptedException {
@@ -723,7 +725,7 @@ class FlowXMLMessageListenerTest {
         try {
             listener.startReceiverThreads(1, threadNamePrefix, message -> {
             }, 60000);
-            Thread watchdog = sleepingWatchdogOf(threadNamePrefix);
+            Thread watchdog = idleThreadNamed(threadNamePrefix + "-watchdog");
 
             watchdog.interrupt();
 
@@ -734,44 +736,77 @@ class FlowXMLMessageListenerTest {
     }
 
     @Test
+    @ResourceLock(LISTENER_LOGGER)
     void anInterruptOfTheWatchdog_logsNoError() {
         FlowXMLMessageListener listener = new FlowXMLMessageListener();
         String threadNamePrefix = "interrupted-watchdog-logs";
-        Logger listenerLogger = (Logger) LoggerFactory.getLogger(FlowXMLMessageListener.class);
-        Level configuredLevel = listenerLogger.getLevel();
-        ListAppender<ILoggingEvent> listenerLog = new ListAppender<>();
-        // the other tests of this class log through the same logger from their own threads while this one reads
-        listenerLog.list = new CopyOnWriteArrayList<>();
-        listenerLog.start();
-        listenerLogger.addAppender(listenerLog);
-        listenerLogger.setLevel(Level.ERROR);
-        try {
+        try (ListenerErrors listenerErrors = ListenerErrors.capture()) {
             listener.startReceiverThreads(1, threadNamePrefix, message -> {
             }, 60000);
-            Thread watchdog = sleepingWatchdogOf(threadNamePrefix);
+            Thread watchdog = idleThreadNamed(threadNamePrefix + "-watchdog");
 
             watchdog.interrupt();
             listener.stopReceiverThreads();
 
-            assertThat(listenerLog.list)
-                    .filteredOn(event -> event.getThreadName().equals(watchdog.getName()))
-                    .filteredOn(event -> event.getLevel() == Level.ERROR)
-                    .isEmpty();
+            assertThat(listenerErrors.loggedBy(watchdog)).isEmpty();
         } finally {
-            listenerLogger.detachAppender(listenerLog);
-            listenerLogger.setLevel(configuredLevel);
             listener.stopReceiverThreads();
         }
     }
 
-    private static Thread sleepingWatchdogOf(String threadNamePrefix) {
-        String watchdogName = threadNamePrefix + "-watchdog";
-        Thread watchdog = Thread.getAllStackTraces().keySet().stream()
-                .filter(thread -> thread.getName().equals(watchdogName))
+    /**
+     * Today a stop interrupts no idle worker, because its poll ends sooner than the stop waits; this holds the worker
+     * quiet should either of the two durations change.
+     */
+    @Test
+    @ResourceLock(LISTENER_LOGGER)
+    void anInterruptOfAnIdleWorker_duringAStop_logsNoError() throws InterruptedException {
+        FlowXMLMessageListener listener = new FlowXMLMessageListener();
+        String threadNamePrefix = "interrupted-idle-worker";
+        try (ListenerErrors listenerErrors = ListenerErrors.capture()) {
+            listener.startReceiverThreads(1, threadNamePrefix, message -> {
+            }, 60000);
+            Thread worker = idleThreadNamed(threadNamePrefix + "-0");
+            Thread stopper = new Thread(listener::stopReceiverThreads);
+            stopper.start();
+            await().pollInterval(1, TimeUnit.MILLISECONDS).atMost(5, TimeUnit.SECONDS)
+                    .until(() -> stopper.getState() == Thread.State.TIMED_WAITING);
+
+            worker.interrupt();
+            stopper.join();
+
+            assertThat(listenerErrors.loggedBy(worker)).isEmpty();
+        } finally {
+            listener.stopReceiverThreads();
+        }
+    }
+
+    @Test
+    void aMessageHandler_thatLeavesTheInterruptFlagSet_keepsItsWorkerReceiving() {
+        FlowXMLMessageListener listener = new FlowXMLMessageListener();
+        List<BytesXMLMessage> handledMessages = new CopyOnWriteArrayList<>();
+        try {
+            listener.startReceiverThreads(1, "handler-leaves-interrupt", message -> {
+                handledMessages.add(message);
+                Thread.currentThread().interrupt();
+            }, 60000);
+
+            listener.onReceive(mockMessage());
+            listener.onReceive(mockMessage());
+
+            await().atMost(5, TimeUnit.SECONDS).until(() -> handledMessages.size() == 2);
+        } finally {
+            listener.stopReceiverThreads();
+        }
+    }
+
+    private static Thread idleThreadNamed(String threadName) {
+        Thread idleThread = Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().equals(threadName))
                 .findFirst()
                 .orElseThrow();
-        await().atMost(5, TimeUnit.SECONDS).until(() -> watchdog.getState() == Thread.State.TIMED_WAITING);
-        return watchdog;
+        await().atMost(5, TimeUnit.SECONDS).until(() -> idleThread.getState() == Thread.State.TIMED_WAITING);
+        return idleThread;
     }
 
     private static void stopWhileInterrupted(FlowXMLMessageListener listener) {
@@ -835,6 +870,43 @@ class FlowXMLMessageListenerTest {
             Thread.sleep(millis);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * The errors {@link FlowXMLMessageListener} logs while a test runs, which the test logback configuration switches
+     * off. The other tests of this class keep logging through the same logger from their own threads while one reads.
+     * A test that captures holds {@link #LISTENER_LOGGER}: a second capture at once would switch the logger off again
+     * on closing, and the first would then pass on nothing logged.
+     */
+    private static final class ListenerErrors implements AutoCloseable {
+        private final Logger listenerLogger = (Logger) LoggerFactory.getLogger(FlowXMLMessageListener.class);
+        private final Level configuredLevel = listenerLogger.getLevel();
+        private final ListAppender<ILoggingEvent> appender = new ListAppender<>();
+
+        private ListenerErrors() {
+            appender.list = new CopyOnWriteArrayList<>();
+            appender.start();
+            listenerLogger.addAppender(appender);
+            listenerLogger.setLevel(Level.ERROR);
+        }
+
+        static ListenerErrors capture() {
+            return new ListenerErrors();
+        }
+
+        List<String> loggedBy(Thread thread) {
+            return appender.list.stream()
+                    .filter(event -> event.getThreadName().equals(thread.getName()))
+                    .filter(event -> event.getLevel() == Level.ERROR)
+                    .map(ILoggingEvent::getFormattedMessage)
+                    .toList();
+        }
+
+        @Override
+        public void close() {
+            listenerLogger.detachAppender(appender);
+            listenerLogger.setLevel(configuredLevel);
         }
     }
 }
