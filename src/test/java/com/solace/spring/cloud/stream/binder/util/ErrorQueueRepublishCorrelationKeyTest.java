@@ -84,17 +84,16 @@ class ErrorQueueRepublishCorrelationKeyTest {
 
         key.handleError();
 
-        // After 1 attempt and then exceeding max, fallback should settle as FAILED
         verify(errorQueueInfrastructure, times(1)).send(eq(message), eq(key));
+        verify(message).settle(XMLMessage.Outcome.FAILED);
     }
 
     @Test
-    void testHandleErrorFallbackRequeues() throws Exception {
+    void testHandleErrorFallbackSettlesAsFailed() throws Exception {
         when(errorQueueInfrastructure.getMaxDeliveryAttempts()).thenReturn(0L);
 
         key.handleError();
 
-        // 0 max attempts means immediate fallback -> settle FAILED
         verify(message).settle(XMLMessage.Outcome.FAILED);
         verify(errorQueueInfrastructure, never()).send(any(), any());
     }

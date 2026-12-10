@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- STTRS-3657: When the broker refused every copy of a failed message to the error queue, for instance because the error queue was full, the binder logged at INFO that the message would be re-queued. With auto-acknowledgement the binding has already accepted such a message, so it is lost. The binder now logs an error that names the error queue and the message, and [Error Queue Republishing](API.md#error-queue-republishing) describes when the message is lost and why the error queue must be monitored and drained. This change does not prevent the loss.
 - STTRS-3674: A consumer binding whose watchdog did not stop within five seconds and was interrupted logged that interrupt as an ERROR `sleep interrupted`. The interrupt now ends the watchdog without an ERROR; the WARN that names the interrupted thread remains.
 
 ## [10.2.0] - 2026-12-04

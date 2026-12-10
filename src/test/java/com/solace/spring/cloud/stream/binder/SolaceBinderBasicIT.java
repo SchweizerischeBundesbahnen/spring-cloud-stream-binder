@@ -1,5 +1,8 @@
 package com.solace.spring.cloud.stream.binder;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import com.solace.spring.cloud.stream.binder.messaging.SolaceBinderHeaders;
 import com.solace.spring.cloud.stream.binder.messaging.SolaceHeaders;
 import com.solace.spring.cloud.stream.binder.properties.SolaceConsumerProperties;
@@ -12,6 +15,7 @@ import com.solace.spring.cloud.stream.binder.test.util.SimpleJCSMPEventHandler;
 import com.solace.spring.cloud.stream.binder.test.util.SolaceTestBinder;
 import com.solace.spring.cloud.stream.binder.util.CorrelationData;
 import com.solace.spring.cloud.stream.binder.util.DestinationType;
+import com.solace.spring.cloud.stream.binder.util.ErrorQueueRepublishCorrelationKey;
 import com.solace.test.integration.junit.jupiter.extension.ExecutorServiceExtension;
 import com.solace.test.integration.junit.jupiter.extension.ExecutorServiceExtension.ExecSvc;
 import com.solace.test.integration.junit.jupiter.extension.PubSubPlusExtension;
@@ -34,6 +38,7 @@ import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junitpioneer.jupiter.cartesian.CartesianTest;
 import org.junitpioneer.jupiter.cartesian.CartesianTest.Values;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.cloud.stream.binder.*;
 import org.springframework.cloud.stream.config.BindingProperties;
@@ -59,6 +64,7 @@ import java.util.stream.IntStream;
 
 import static com.solace.spring.cloud.stream.binder.test.util.RetryableAssertions.retryAssert;
 import static com.solace.spring.cloud.stream.binder.test.util.SolaceSpringCloudStreamAssertions.*;
+import static com.solace.spring.cloud.stream.binder.util.XMLMessageIds.messageIdOf;
 import static org.assertj.core.api.Assertions.*;
 import static org.assertj.core.api.Assertions.fail;
 import static org.junit.jupiter.api.Assertions.*;
@@ -77,6 +83,9 @@ import static org.junit.jupiter.api.Assertions.*;
 @Isolated
 @DirtiesContext
 public class SolaceBinderBasicIT extends SpringCloudStreamContext {
+
+    private static final int ERROR_QUEUE_QUOTA_MB = 1;
+    private static final int MORE_THAN_THE_ERROR_QUEUE_QUOTA_BYTES = 1_100_000;
 
     @BeforeEach
     void setUp(JCSMPSession jcsmpSession, SempV2Api sempV2Api) {
@@ -443,6 +452,93 @@ public class SolaceBinderBasicIT extends SpringCloudStreamContext {
 
         producerBinding.unbind();
         consumerBinding.unbind();
+    }
+
+    /**
+     * The binding accepts a failed message once it has published the copy to the error queue, before the broker
+     * confirms the copy. When the broker refuses the copy because the error queue is full, the message is on neither
+     * queue, and the error log is the only trace an operator gets of it. The broker still takes a copy while the error
+     * queue is below its quota, so the first copy is larger than the quota to leave the queue full.
+     */
+    @Test
+    public void aFailedMessage_whoseCopyTheFullErrorQueueRefuses_logsItsLossAtError(
+            JCSMPSession jcsmpSession,
+            SempV2Api sempV2Api,
+            TestInfo testInfo) throws Exception {
+        SolaceTestBinder binder = getBinder();
+        String vpnName = (String) jcsmpSession.getProperty(JCSMPProperties.VPN_NAME);
+        String destination0 = RandomStringUtils.randomAlphanumeric(10);
+
+        DirectChannel moduleOutputChannel = createBindableChannel("output", new BindingProperties());
+        Binding<MessageChannel> producerBinding = binder.bindProducer(
+                destination0, moduleOutputChannel, createProducerProperties(testInfo));
+
+        ExtendedConsumerProperties<SolaceConsumerProperties> consumerProperties = createConsumerProperties();
+        consumerProperties.setMaxAttempts(1);
+        consumerProperties.getExtension().setAutoBindErrorQueue(true);
+        consumerProperties.getExtension().setErrorQueueQuota(ERROR_QUEUE_QUOTA_MB);
+        DirectChannel moduleInputChannel = createBindableChannel("input", new BindingProperties());
+        Binding<MessageChannel> consumerBinding = binder.bindConsumer(
+                destination0, RandomStringUtils.randomAlphanumeric(10), moduleInputChannel, consumerProperties);
+        String errorQueueName = binder.getConsumerErrorQueueName(consumerBinding);
+
+        List<String> failedMessageIds = new CopyOnWriteArrayList<>();
+        moduleInputChannel.subscribe(msg -> {
+            failedMessageIds.add(messageIdOf(StaticMessageHeaderAccessor.<XMLMessage>getSourceData(msg)));
+            throw new RuntimeException("Throwing expected exception!");
+        });
+
+        List<ILoggingEvent> errorQueueLogEvents = new CopyOnWriteArrayList<>();
+        AppenderBase<ILoggingEvent> errorQueueLogCapture = new AppenderBase<>() {
+            @Override
+            protected void append(ILoggingEvent event) {
+                errorQueueLogEvents.add(event);
+            }
+        };
+        ch.qos.logback.classic.Logger errorQueueLogger =
+                (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(ErrorQueueRepublishCorrelationKey.class);
+        Level configuredLevel = errorQueueLogger.getLevel();
+        errorQueueLogger.setLevel(Level.ERROR);
+        errorQueueLogger.addAppender(errorQueueLogCapture);
+        errorQueueLogCapture.start();
+        try {
+            binderBindUnbindLatency();
+
+            moduleOutputChannel.send(MessageBuilder.withPayload(new byte[MORE_THAN_THE_ERROR_QUEUE_QUOTA_BYTES]).build());
+            retryAssert(() -> assertThat(sempV2Api.monitor()
+                    .getMsgVpnQueueMsgs(vpnName, errorQueueName, 2, null, null, null)
+                    .getData())
+                    .as("the copy of the first failed message fills the error queue")
+                    .hasSize(1));
+
+            moduleOutputChannel.send(MessageBuilder.withPayload(UUID.randomUUID().toString().getBytes()).build());
+            retryAssert(() -> assertThat(failedMessageIds).hasSize(2));
+            String lostMessageId = failedMessageIds.get(1);
+
+            retryAssert(() -> assertThat(errorQueueLogEvents)
+                    .filteredOn(event -> event.getLevel() == Level.ERROR)
+                    .extracting(ILoggingEvent::getFormattedMessage)
+                    .containsExactly(String.format("Could not republish XMLMessage %s to error queue %s in %s " +
+                                    "attempts. The message is lost if the binding has already accepted it, and " +
+                                    "redelivered otherwise",
+                            lostMessageId, errorQueueName,
+                            consumerProperties.getExtension().getErrorQueueMaxDeliveryAttempts())));
+            retryAssert(() -> assertThat(sempV2Api.monitor()
+                    .getMsgVpnQueueMsgs(vpnName, binder.getConsumerQueueName(consumerBinding), 2, null, null, null)
+                    .getData())
+                    .as("the source queue no longer holds the message the error queue refused")
+                    .isEmpty());
+            assertThat(sempV2Api.monitor()
+                    .getMsgVpnQueueMsgs(vpnName, errorQueueName, 2, null, null, null)
+                    .getData())
+                    .as("the error queue holds only the copy of the first failed message")
+                    .hasSize(1);
+        } finally {
+            errorQueueLogger.detachAppender(errorQueueLogCapture);
+            errorQueueLogger.setLevel(configuredLevel);
+            producerBinding.unbind();
+            consumerBinding.unbind();
+        }
     }
 
     @Test

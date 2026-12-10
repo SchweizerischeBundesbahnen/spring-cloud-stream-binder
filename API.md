@@ -328,7 +328,7 @@ See [SolaceCommonProperties](src/main/java/com/solace/spring/cloud/stream/binder
 > While the default SpEL expression consistently returns a value adhering to [Generated Error Queue Name Syntax](#generated-error-queue-name-syntax), directly configuring this SpEL expression string as your custom default is not supported. The default value for this config option is subject to change without notice.
 
 `errorQueueMaxDeliveryAttempts`
-:   Maximum number of attempts to send a failed message to the error queue. When all delivery attempts have been exhausted, the failed message will be requeued.
+:   Maximum number of attempts to publish the copy of a failed message to the error queue. See [Error Queue Republishing](#error-queue-republishing) for what happens to the message when the broker refuses all of them.
     Default: `3`
 
 `errorQueueAccessType`
@@ -342,7 +342,7 @@ See [SolaceCommonProperties](src/main/java/com/solace/spring/cloud/stream/binder
     See: [EndpointProperties.setPermission(int)](https://docs.solace.com/API-Developer-Online-Ref-Documentation/java/com/solacesystems/jcsmp/EndpointProperties.html#setPermission(int))
 
 `errorQueueDiscardBehaviour`
-:   If specified, whether to notify sender if a message fails to be enqueued to the error queue.
+:   If specified, whether to notify sender if a message fails to be enqueued to the error queue. See [Error Queue Republishing](#error-queue-republishing) for what `1` (`DISCARD_NOTIFY_SENDER_OFF`) means for a failed message.
     Default: `null`
     See: [EndpointProperties.setDiscardBehavior(int)](https://docs.solace.com/API-Developer-Online-Ref-Documentation/java/com/solacesystems/jcsmp/EndpointProperties.html#setDiscardBehavior(int))
 
@@ -904,7 +904,7 @@ For each acknowledgement status, the binder will perform the following actions:
 | Status | Action |
 | --- | --- |
 | ACCEPT | **Positive Acknowledgment (ACK)**. The message is removed from the broker's queue. |
-| REJECT | **Negative Acknowledgment (NACK) - Failed**.<br>• If `autoBindErrorQueue` is `true`: The binder republishes the message to the error queue and then `ACCEPT`s the original message to remove it from the source queue.<br>• If `autoBindErrorQueue` is `false`: The binder sends a `REJECTED` settlement outcome to the broker. The broker will then discard the message or move it to the DMQ (if configured). Refer to [Failed Consumer Message Error Handling](#failed-consumer-message-error-handling) for more info. |
+| REJECT | **Negative Acknowledgment (NACK) - Failed**.<br>• If `autoBindErrorQueue` is `true`: The binder republishes the message to the error queue and `ACCEPT`s the original message once the broker has taken the copy. If the broker refuses every copy, the original message is redelivered. Refer to [Error Queue Republishing](#error-queue-republishing) for more info.<br>• If `autoBindErrorQueue` is `false`: The binder sends a `REJECTED` settlement outcome to the broker. The broker will then discard the message or move it to the DMQ (if configured). Refer to [Failed Consumer Message Error Handling](#failed-consumer-message-error-handling) for more info. |
 | REQUEUE | **Negative Acknowledgment (NACK) - Redeliver**. The binder sends a `FAILED` settlement outcome to the broker. The broker will redeliver the message to the consumer flow. Redelivery continues until the message is `ACCEPT`ed or the queue's max redelivery count is exceeded (at which point it moves to DMQ). Refer to [Message Redelivery](#message-redelivery) for more info. |
 
 > [!IMPORTANT]
@@ -994,6 +994,12 @@ A simple error handling strategy in which failed messages are redelivered from t
 First, it must be noted that an Error Queue is different from a [Dead Message Queue (DMQ)](https://docs.solace.com/Configuring-and-Managing/Setting-Dead-Msg-Queues.htm). In particular, a DMQ is used to capture re-routed failed messages as a consequence of Solace PubSub+ messaging features such as TTL expiration or exceeding a message's max redelivery count. Whereas the purpose of an Error Queue is to capture re-routed messages which have been successfully consumed from the message broker, yet cannot be processed by the application.
 
 An Error Queue can be provisioned for a particular consumer group by setting the `autoBindErrorQueue` consumer config option to `true`. This Error Queue is simply another durable queue which is named as per the [Generated Error Queue Name Syntax](#generated-error-queue-name-syntax) section. And like the queues used for consumer groups, its endpoint properties can be configured by means of any consumer properties whose names begin with "errorQueue".
+
+> [!IMPORTANT]
+> With auto-acknowledgement, and with `maxAttempts` set to `0` even after `noAutoAck()`, the binding publishes a copy of a failed message to the Error Queue and accepts the message on its own queue right away, without waiting for the broker to confirm the copy. If the broker refuses the copy, for instance because the Error Queue is full, the binding publishes it again, up to `errorQueueMaxDeliveryAttempts` times in all, and then logs an error that names the Error Queue and the message. The message is lost: it is on neither queue.
+> A message the application rejects itself with `REJECT` is accepted only once the broker has taken the copy. If the broker refuses every copy, that message is redelivered.
+> An Error Queue that does not notify the sender on discard, such as one provisioned with `errorQueueDiscardBehaviour` set to `1` (`EndpointProperties.DISCARD_NOTIFY_SENDER_OFF`), drops a copy it cannot take without telling the binding. The message is then lost without any error in the log.
+> Monitor the Error Queue and drain it, so that it never fills up.
 
 > [!NOTE]
 > Error Queues should not be used with anonymous consumer groups.
