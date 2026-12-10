@@ -8,6 +8,11 @@ import lombok.extern.slf4j.Slf4j;
 
 import static com.solace.spring.cloud.stream.binder.util.XMLMessageIds.messageIdOf;
 
+/**
+ * Carries a failed message through its republish to the error queue: retries a copy that cannot be sent or that the
+ * broker refuses, accepts the failed message once the broker has taken the copy, and settles it as failed when every
+ * attempt is used up.
+ */
 @Slf4j
 @RequiredArgsConstructor
 public class ErrorQueueRepublishCorrelationKey {
@@ -27,33 +32,33 @@ public class ErrorQueueRepublishCorrelationKey {
                 break;
             } else {
                 errorQueueDeliveryAttempt++;
-                log.info(String.format("Republishing XMLMessage %s to error queue %s - attempt %s of %s",
+                log.info("Republishing XMLMessage {} to error queue {} - attempt {} of {}",
                         getSourceMessageId(), errorQueueInfrastructure.getErrorQueueName(),
-                        errorQueueDeliveryAttempt, errorQueueInfrastructure.getMaxDeliveryAttempts()));
+                        errorQueueDeliveryAttempt, errorQueueInfrastructure.getMaxDeliveryAttempts());
                 try {
                     errorQueueInfrastructure.send(message, this);
                     break;
                 } catch (Exception e) {
-                    log.warn(String.format("Could not send XMLMessage %s to error queue %s",
-                            getSourceMessageId(),
-                            errorQueueInfrastructure.getErrorQueueName()));
+                    log.warn("Could not send XMLMessage {} to error queue {}",
+                            getSourceMessageId(), errorQueueInfrastructure.getErrorQueueName(), e);
                 }
             }
         }
     }
 
     private void fallback() {
-        log.info(String.format(
-                "Exceeded max error queue delivery attempts. XMLMessage %s will be re-queued",
-                getSourceMessageId()));
-        requeueMessage(message);
+        log.error("Could not republish XMLMessage {} to error queue {} in {} attempts. The message is lost if the " +
+                        "binding has already accepted it, and redelivered otherwise",
+                getSourceMessageId(), errorQueueInfrastructure.getErrorQueueName(),
+                errorQueueInfrastructure.getMaxDeliveryAttempts());
+        settleAsFailed();
     }
 
-    private void requeueMessage(BytesXMLMessage bytesXMLMessage) {
+    private void settleAsFailed() {
         try {
-            bytesXMLMessage.settle(XMLMessage.Outcome.FAILED);
+            message.settle(XMLMessage.Outcome.FAILED);
         } catch (JCSMPException ex) {
-            log.error("failed to requeue message", ex);
+            log.error("Could not settle XMLMessage {} as failed", getSourceMessageId(), ex);
         }
     }
 

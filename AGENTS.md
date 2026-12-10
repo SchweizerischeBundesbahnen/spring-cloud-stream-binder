@@ -270,6 +270,11 @@ SOLACE_JAVA_HOST=tcp://localhost:55555 mvn verify -P it_tests > maven_it_tests.l
 - Must support `autoBindErrorQueue` configuration
 - Must handle republish failures gracefully without risking a message drop
 - Error messages must include original message context and correlation metrics
+- JCSMP ignores a second settlement: `ackMessage()` and `settle(...)` on a message that is already settled return
+  without effect, and JCSMP does not tell whether a message is settled. With auto-acknowledgement, and with
+  `maxAttempts` 0 even after `noAutoAck()`, the binding accepts a failed message as soon as the copy to the error
+  queue is published, so the `settle(FAILED)` after a copy the broker refused does nothing and the message is lost.
+  `SolaceBinderBasicIT` pins the error the binder logs for it.
 
 ---
 

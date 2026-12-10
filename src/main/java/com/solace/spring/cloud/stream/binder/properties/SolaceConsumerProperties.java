@@ -53,8 +53,8 @@ public class SolaceConsumerProperties extends SolaceCommonProperties {
     private String errorQueueNameExpression = "'scst/error/' + (isAnonymous ? 'an/' : 'wk/') + (group?.trim() + '/') + 'plain/' + destination.trim().replaceAll('[*>]', '_')";
 
     /**
-     * Maximum number of attempts to send a failed message to the error queue.
-     * When all delivery attempts have been exhausted, the failed message will be requeued.
+     * Maximum number of attempts to publish the copy of a failed message to the error queue.
+     * When the broker refuses all of them, the message is lost if the binding has already accepted it.
      */
     private long errorQueueMaxDeliveryAttempts = 3;
     /**
