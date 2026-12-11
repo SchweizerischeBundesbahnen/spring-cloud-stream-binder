@@ -13,6 +13,7 @@ import com.solace.spring.cloud.stream.binder.test.spring.SpringCloudStreamContex
 import com.solace.spring.cloud.stream.binder.test.spring.configuration.TestMeterRegistryConfiguration;
 import com.solace.spring.cloud.stream.binder.test.util.SimpleJCSMPEventHandler;
 import com.solace.spring.cloud.stream.binder.test.util.SolaceTestBinder;
+import com.solace.spring.cloud.stream.binder.util.QualityOfService;
 import com.solace.test.integration.junit.jupiter.extension.ExecutorServiceExtension;
 import com.solace.test.integration.junit.jupiter.extension.ExecutorServiceExtension.ExecSvc;
 import com.solace.test.integration.junit.jupiter.extension.PubSubPlusExtension;
@@ -20,6 +21,7 @@ import com.solace.test.integration.semp.v2.SempV2Api;
 import com.solace.test.integration.semp.v2.config.model.ConfigMsgVpnQueueSubscription;
 import com.solacesystems.jcsmp.Queue;
 import com.solacesystems.jcsmp.*;
+import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import lombok.extern.slf4j.Slf4j;
@@ -46,6 +48,7 @@ import org.springframework.util.MimeTypeUtils;
 
 import java.lang.reflect.Field;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -186,6 +189,78 @@ public class SolaceBinderMeterIT {
         });
 
         consumerBinding.unbind();
+    }
+
+    @Test
+    public void aTopicConsumer_withABusyWorker_recordsItsBacklogUnderTheBindingName(@Autowired SimpleMeterRegistry meterRegistry,
+                                                                                     JCSMPSession jcsmpSession,
+                                                                                     SpringCloudStreamContext context) throws Exception {
+        SolaceTestBinder binder = context.getBinder();
+        String destination0 = RandomStringUtils.randomAlphanumeric(10);
+
+        ExtendedConsumerProperties<SolaceConsumerProperties> consumerProperties = context.createConsumerProperties();
+        consumerProperties.getExtension().setQualityOfService(QualityOfService.AT_MOST_ONCE);
+        consumerProperties.setConcurrency(1);
+        DirectChannel moduleInputChannel = context.createBindableChannel(
+                RandomStringUtils.randomAlphanumeric(100), new BindingProperties());
+        Binding<MessageChannel> consumerBinding = binder.bindConsumer(destination0, null, moduleInputChannel, consumerProperties);
+        context.binderBindUnbindLatency();
+        consumerProperties.populateBindingName(consumerBinding.getBindingName());
+        String bindingName = consumerProperties.getBindingName();
+
+        CountDownLatch handlerEntered = new CountDownLatch(1);
+        CountDownLatch handlerRelease = new CountDownLatch(1);
+        moduleInputChannel.subscribe(message -> {
+            handlerEntered.countDown();
+            try {
+                handlerRelease.await(1, TimeUnit.MINUTES);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        XMLMessageProducer producer = jcsmpSession.getMessageProducer(new SimpleJCSMPEventHandler());
+        try {
+            producer.send(directMessage(), JCSMPFactory.onlyInstance().createTopic(destination0));
+            // Send the second message only when the worker holds the first. A sample taken earlier counts both as
+            // waiting, and the maximum of the meter keeps that count.
+            assertThat(handlerEntered.await(1, TimeUnit.MINUTES)).as("the first message reached the handler").isTrue();
+            producer.send(directMessage(), JCSMPFactory.onlyInstance().createTopic(destination0));
+        } finally {
+            producer.close();
+        }
+
+        try {
+            retryAssert(() -> {
+                assertThat(bindingMeter(meterRegistry, SolaceMessageMeterBinder.METER_NAME_QUEUE_SIZE, bindingName).max())
+                        .as("the second message waits while the first one holds the only worker")
+                        .isEqualTo(1);
+                assertThat(bindingMeter(meterRegistry, SolaceMessageMeterBinder.METER_NAME_ACTIVE_MESSAGES_SIZE, bindingName).max())
+                        .isEqualTo(1);
+                assertThat(bindingMeter(meterRegistry, SolaceMessageMeterBinder.METER_NAME_QUEUE_BACKPRESSURE, bindingName).count())
+                        .isPositive();
+            });
+        } finally {
+            handlerRelease.countDown();
+        }
+        retryAssert(() -> assertThat(bindingMeter(meterRegistry, SolaceMessageMeterBinder.METER_NAME_QUEUE_WAIT_TIME, bindingName).count())
+                .isEqualTo(2));
+
+        consumerBinding.unbind();
+    }
+
+    private static BytesMessage directMessage() {
+        BytesMessage message = JCSMPFactory.onlyInstance().createMessage(BytesMessage.class);
+        message.setDeliveryMode(DeliveryMode.DIRECT);
+        return message;
+    }
+
+    private static DistributionSummary bindingMeter(SimpleMeterRegistry meterRegistry, String meterName, String bindingName) {
+        DistributionSummary meter = meterRegistry.find(meterName)
+                .tag(SolaceMessageMeterBinder.TAG_NAME, bindingName)
+                .summary();
+        assertThat(meter).as("meter %s of binding %s", meterName, bindingName).isNotNull();
+        return meter;
     }
 
     @Test
