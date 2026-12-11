@@ -19,12 +19,16 @@ import org.springframework.messaging.Message;
 import org.springframework.util.CollectionUtils;
 
 import java.util.*;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
+/**
+ * Hands the direct messages of one consumer binding with {@code qualityOfService: AT_MOST_ONCE} to its worker threads.
+ */
 @Slf4j
 @Setter
 public class JCSMPInboundTopicMessageProducer extends MessageProducerSupport implements OrderlyShutdownCapable, Pausable {
@@ -35,10 +39,11 @@ public class JCSMPInboundTopicMessageProducer extends MessageProducerSupport imp
     private final AtomicBoolean paused = new AtomicBoolean(false);
     private final Optional<SolaceMeterAccessor> solaceMeterAccessor;
     private final Optional<TracingProxy> tracingProxy;
-    private final ExecutorService executorService;
+    private final ThreadPoolExecutor executorService;
     private final JCSMPInboundTopicMessageMultiplexer.LivecycleHooks livecycleHooks;
     private final XMLMessageMapper xmlMessageMapper = new XMLMessageMapper();
-    private final List<BytesXMLMessage> pauseQueue = new ArrayList<>();
+    private final Queue<BytesXMLMessage> pauseQueue = new ConcurrentLinkedQueue<>();
+    private final Object pauseAndResumeLock = new Object();
     private final AcknowledgmentCallback noop = status -> {
     };
 
@@ -55,34 +60,52 @@ public class JCSMPInboundTopicMessageProducer extends MessageProducerSupport imp
         setBeanFactory(beanFactory);
         this.solaceMeterAccessor = solaceMeterAccessor;
         this.tracingProxy = tracingProxy;
-        this.executorService = Executors.newFixedThreadPool(Math.max(1, consumerProperties.getConcurrency()));
+        int concurrency = Math.max(1, consumerProperties.getConcurrency());
+        this.executorService = new ThreadPoolExecutor(concurrency, concurrency, 0L, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(), new ThreadPoolExecutor.DiscardPolicy());
         this.livecycleHooks = livecycleHooks;
     }
 
     public void onReceive(final BytesXMLMessage msg) {
-        if (this.paused.get()) {
-            synchronized (this.pauseQueue) {
-                pauseQueue.add(msg);
-            }
+        if (!this.paused.get()) {
+            handToWorker(msg);
             return;
         }
-        executorService.execute(() -> {
-            try {
-                Message<?> message;
-                // since the BytesXMLMessage is not thread safe we can't access it with multiple threads and therefore need a lock to avoid race conditions
-                synchronized (msg) {
-                    message = xmlMessageMapper.map(msg, noop, consumerProperties.getExtension());
-                }
-                Consumer<Message<?>> sendToCustomerConsumer = this::sendMessageWithProcessingTimeTracking;
-                if (tracingProxy.isPresent() && msg.getProperties() != null && tracingProxy.get().hasTracingHeader(msg.getProperties())) {
-                    sendToCustomerConsumer = tracingProxy.get().wrapInTracingContext(msg.getProperties(), sendToCustomerConsumer);
-                }
-                sendToCustomerConsumer.accept(message);
-                solaceMeterAccessor.ifPresent(meterAccessor -> meterAccessor.recordMessage(consumerProperties.getBindingName(), msg));
-            } catch (Exception ex) {
-                log.error("onReceive", ex);
+        pauseQueue.add(msg);
+        boolean resumedBeforeTheMessageWasHeld = !this.paused.get();
+        if (resumedBeforeTheMessageWasHeld) {
+            handOverHeldMessages();
+        }
+    }
+
+    private void handOverHeldMessages() {
+        BytesXMLMessage heldMessage = pauseQueue.poll();
+        while (heldMessage != null) {
+            handToWorker(heldMessage);
+            heldMessage = pauseQueue.poll();
+        }
+    }
+
+    private void handToWorker(BytesXMLMessage msg) {
+        executorService.execute(() -> handToConsumer(msg));
+    }
+
+    private void handToConsumer(BytesXMLMessage msg) {
+        try {
+            Message<?> message;
+            // since the BytesXMLMessage is not thread safe we can't access it with multiple threads and therefore need a lock to avoid race conditions
+            synchronized (msg) {
+                message = xmlMessageMapper.map(msg, noop, consumerProperties.getExtension());
             }
-        });
+            Consumer<Message<?>> sendToCustomerConsumer = this::sendMessageWithProcessingTimeTracking;
+            if (tracingProxy.isPresent() && msg.getProperties() != null && tracingProxy.get().hasTracingHeader(msg.getProperties())) {
+                sendToCustomerConsumer = tracingProxy.get().wrapInTracingContext(msg.getProperties(), sendToCustomerConsumer);
+            }
+            sendToCustomerConsumer.accept(message);
+            solaceMeterAccessor.ifPresent(meterAccessor -> meterAccessor.recordMessage(consumerProperties.getBindingName(), msg));
+        } catch (Exception ex) {
+            log.error("onReceive", ex);
+        }
     }
 
     private void sendMessageWithProcessingTimeTracking(Message<?> message) {
@@ -129,6 +152,19 @@ public class JCSMPInboundTopicMessageProducer extends MessageProducerSupport imp
         this.livecycleHooks.stop(this);
     }
 
+    /**
+     * Stops the binding for good. The worker threads hand the messages already queued for them to the handler, and
+     * then end. Messages held while the binding is paused are dropped.
+     */
+    @Override
+    public void destroy() {
+        try {
+            super.destroy();
+        } finally {
+            executorService.shutdown();
+        }
+    }
+
     @Override
     public int beforeShutdown() {
         this.stop();
@@ -143,22 +179,23 @@ public class JCSMPInboundTopicMessageProducer extends MessageProducerSupport imp
     @Override
     public void pause() {
         log.info(String.format("Pausing inbound adapter %s", id));
-        paused.set(true);
+        synchronized (pauseAndResumeLock) {
+            paused.set(true);
+        }
     }
 
+    /**
+     * Resumes the delivery to the handler. The messages held during the pause go to the worker threads before any
+     * message that arrives after this call returns.
+     */
     @Override
     public void resume() {
         log.info(String.format("Resuming inbound adapter %s", id));
-        paused.set(false);
-        executorService.execute(() -> {
-            synchronized (this.pauseQueue) {
-                Iterator<BytesXMLMessage> iterator = this.pauseQueue.iterator();
-                while (iterator.hasNext()) {
-                    this.onReceive(iterator.next());
-                    iterator.remove();
-                }
-            }
-        });
+        synchronized (pauseAndResumeLock) {
+            handOverHeldMessages();
+            paused.set(false);
+            handOverHeldMessages();
+        }
     }
 
     @Override
