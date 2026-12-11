@@ -4,7 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- #199: A topic consumer (`qualityOfService: AT_MOST_ONCE`) records `solace.message.queue.size`, `solace.message.active.size`, `solace.message.queue.backpressure` and `solace.message.queue.wait.time` like a queue consumer, so the backlog that grows on its heap when the handler falls behind shows in the metrics. Messages held while the binding is paused count as waiting. Its worker threads are named `<binding destination>-<index>`, like those of a queue consumer. See [Solace Binder Metrics](API.md#solace-binder-metrics).
+
 ### Fixed
+- #199: A topic consumer did not record `solace.message.processing.time` for a message whose hand-over to the binding threw an exception. It now records it for every message, and measures from the moment its worker thread takes the message, like a queue consumer.
 - #199: Resuming a paused topic consumer queued the messages held during the pause behind those that arrived after the resume, and a second pause during that hand-over could pass a held message to the handler twice. The held messages now go to the workers before any message that arrives after the resume.
 - #199: The worker threads of a topic consumer outlived its binding. They now end when the binding is unbound, once they have handed the messages already queued for them to the handler. Messages held by a paused binding are dropped at unbind.
 - STTRS-3657: When the broker refused every copy of a failed message to the error queue, for instance because the error queue was full, the binder logged at INFO that the message would be re-queued. With auto-acknowledgement the binding has already accepted such a message, so it is lost. The binder now logs an error that names the error queue and the message, and [Error Queue Republishing](API.md#error-queue-republishing) describes when the message is lost and why the error queue must be monitored and drained. This change does not prevent the loss.

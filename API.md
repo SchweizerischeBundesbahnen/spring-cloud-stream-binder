@@ -1158,15 +1158,20 @@ Leveraging [Spring Metrics](https://docs.spring.io/spring-boot/docs/current/refe
 > [!NOTE]
 > Time-based metrics (`backpressure`, `wait.time`, `processing.time`) are registered as `DistributionSummary` with a `milliseconds` base unit, **not** as `Timer`. This means Micrometer does **not** auto-convert the values to seconds. The recorded values are always in milliseconds.
 
-| Name | Type | Tags | Description |
-| --- | --- | --- | --- |
-| `solace.message.size.payload` | `DistributionSummary` Base Units: `bytes` | *   `name: <bindingName>` | Message payload size. This is the payload size of the messages received (if `name` is a consumer binding) or published (if `name` is a producer binding) from/to a PubSub+ broker. |
-| `solace.message.size.total` | `DistributionSummary` Base Units: `bytes` | *   `name: <bindingName>` | Total message size. This is the total size of the messages received (if `name` is a consumer binding) or published (if `name` is a producer binding) from/to a PubSub+ broker. |
-| `solace.message.queue.size` | `DistributionSummary` Base Units: `messages` | *   `name: <bindingName>` | Internal message queue size. Number of messages waiting in the binder's internal queue to be processed by worker threads. Updates periodically (every 1s). |
-| `solace.message.active.size` | `DistributionSummary` Base Units: `messages` | *   `name: <bindingName>` | Messages currently being processed. Number of messages actively being processed by worker threads. Updates periodically (every 1s). |
-| `solace.message.queue.backpressure` | `DistributionSummary` Base Units: `milliseconds` | *   `name: <bindingName>` | Queue backpressure (wait time of oldest message). The time in milliseconds that the oldest message currently waiting in the queue has been waiting. This metric represents the current maximum wait time for a message to check out of the queue. Updates periodically (every 1s). |
-| `solace.message.queue.wait.time` | `DistributionSummary` Base Units: `milliseconds` | *   `name: <bindingName>` | Queue wait time. The time in milliseconds that a message spent waiting in the internal queue before processing started. Recorded for every message just before the user handler is invoked. |
-| `solace.message.processing.time` | `DistributionSummary` Base Units: `milliseconds` | *   `name: <bindingName>` | Message processing duration. How long each message took to process, measured from when the worker thread received the message until processing completed. This includes the time spent in the user's message handler. |
+| Name | Type | Tags | Recorded for | Description |
+| --- | --- | --- | --- | --- |
+| `solace.message.size.payload` | `DistributionSummary` Base Units: `bytes` | *   `name: <bindingName>` | Consumer and producer bindings | Message payload size. This is the payload size of the messages received (if `name` is a consumer binding) or published (if `name` is a producer binding) from/to a PubSub+ broker. |
+| `solace.message.size.total` | `DistributionSummary` Base Units: `bytes` | *   `name: <bindingName>` | Consumer and producer bindings | Total message size. This is the total size of the messages received (if `name` is a consumer binding) or published (if `name` is a producer binding) from/to a PubSub+ broker. |
+| `solace.message.queue.size` | `DistributionSummary` Base Units: `messages` | *   `name: <bindingName>` | Queue and topic consumers | Internal message queue size. Number of messages waiting in the binder's internal queue to be processed by worker threads. Updates periodically (every 1s). |
+| `solace.message.active.size` | `DistributionSummary` Base Units: `messages` | *   `name: <bindingName>` | Queue and topic consumers | Messages currently being processed. Number of messages actively being processed by worker threads. Updates periodically (every 1s). |
+| `solace.message.queue.backpressure` | `DistributionSummary` Base Units: `milliseconds` | *   `name: <bindingName>` | Queue and topic consumers | Queue backpressure (wait time of oldest message). The time in milliseconds that the oldest message currently waiting in the queue has been waiting. This metric represents the current maximum wait time for a message to check out of the queue. Updates periodically (every 1s). |
+| `solace.message.queue.wait.time` | `DistributionSummary` Base Units: `milliseconds` | *   `name: <bindingName>` | Queue and topic consumers | Queue wait time. The time in milliseconds that a message spent waiting in the internal queue before processing started. Recorded for every message just before the user handler is invoked. |
+| `solace.message.processing.time` | `DistributionSummary` Base Units: `milliseconds` | *   `name: <bindingName>` | Queue and topic consumers | Message processing duration. How long each message took to process, measured from when the worker thread received the message until processing completed. This includes the time spent in the user's message handler, and is recorded also when the handler throws. |
+
+A queue consumer reads a queue (`qualityOfService: AT_LEAST_ONCE`, the default); a topic consumer subscribes to its topics directly (`qualityOfService: AT_MOST_ONCE`).
+
+> [!IMPORTANT]
+> A topic consumer has no flow control towards the broker. The messages its handler cannot start right away wait on the heap, in a queue without a bound, and so do the messages that arrive while the binding is paused. `solace.message.queue.size` and `solace.message.queue.backpressure` show that queue growing, even while the handler is stuck.
 
 ### Backpressure SLO Recommendations
 
