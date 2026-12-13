@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [10.3.0] - 2026-12-13
 
 ### Added
 - #199: A topic consumer (`qualityOfService: AT_MOST_ONCE`) records `solace.message.queue.size`, `solace.message.active.size`, `solace.message.queue.backpressure` and `solace.message.queue.wait.time` like a queue consumer, so the backlog that grows on its heap when the handler falls behind shows in the metrics. Messages held while the binding is paused count as waiting. Its worker threads are named `<binding destination>-<index>`, like those of a queue consumer. See [Solace Binder Metrics](API.md#solace-binder-metrics).
