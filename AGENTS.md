@@ -123,6 +123,15 @@ This document describes specialized AI agents that can work on this codebase. Ea
   refuses a second subscription on a topic with `400: Subscription Already Exists`. The binders of
   one session therefore share the one `JCSMPInboundTopicMessageMultiplexer` cached with the
   session. `JCSMPSessionSharingIT` pins this.
+- JCSMP reports an interrupted `JCSMPSession#connect` as `JCSMPFatalErrorException: Unexpected error
+  occurred` while the TCP connect or the write of the login is pending, or as
+  `JCSMPInterruptedException` while it waits for the login response. Either way it clears the interrupt flag of the thread and does not apply
+  `connectRetries`. The only reliable sign is the `InterruptedException` in the cause chain: test
+  that, never the message text or `Thread#isInterrupted`. `createSession` then throws an
+  `IllegalStateException` that says the connect was aborted and sets the interrupt flag again.
+  JCSMP still logs its own `TcpChannel` ERROR for the first shape. `InterruptedSessionConnectIT`
+  pins the login-response shape; the TCP-connect shape has no test, because no address leaves a TCP
+  handshake pending on both Windows and Linux.
 
 ---
 

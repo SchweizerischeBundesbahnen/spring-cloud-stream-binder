@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- STTRS-3315: An application stopped while it still connected its Solace session, for instance a pod removed during its start, failed with `JCSMPFatalErrorException: Unexpected error occurred` or `JCSMPInterruptedException`, which looked like a broker or network error. It now fails with an `IllegalStateException` saying that connecting to the host was aborted because the connecting thread was interrupted, the session health shows the same message, and the thread keeps its interrupt. JCSMP still logs its own ERROR `Unexpected error occurred` from `TcpChannel` when the interrupt hits a pending TCP connect or a pending write of the login. A failed connect is no longer wrapped in two `RuntimeException`s; the JCSMP exception is the direct cause of the one that remains.
+
 ## [10.3.0] - 2026-12-13
 
 ### Added

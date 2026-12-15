@@ -14,11 +14,13 @@ import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.*;
 
 import static com.solacesystems.jcsmp.XMLMessage.Outcome.*;
@@ -31,6 +33,9 @@ import static com.solacesystems.jcsmp.XMLMessage.Outcome.*;
 @RequiredArgsConstructor
 @Configuration
 public class JCSMPSessionConfiguration {
+    private static final String INTERRUPTED_CONNECT = "Connecting the JCSMP session to %s was aborted because the " +
+            "connecting thread was interrupted. This happens when the application is stopped while it starts, " +
+            "and it is not a broker or network error.";
     private final static Map<String, SharedSession> SESSION_CACHE = new HashMap<>();
 
     @PreDestroy
@@ -113,25 +118,29 @@ public class JCSMPSessionConfiguration {
             log.warn("Host was empty, skipping session caching");
             return new SessionCacheEntry(jcsmpProperties, null, null, null, null, null, null, null);
         }
+        String configAsString = sessionCacheKeyOf(jcsmpProperties);
+        SharedSession sharedSession = holdSharedSession(configAsString);
+        SessionCacheEntry sessionCacheEntry = connectOrGiveBack(configAsString, sharedSession, jcsmpProperties, binderHealthContributor, solaceSessionOAuth2TokenProvider);
+        synchronized (SESSION_CACHE) {
+            // A context that adopts a cached session needs the events too: whichever context connects first
+            // owns the session, and without this the others only ever learn that it was up once.
+            sharedSession.addSessionEventHandler(this, solaceSessionEventHandler);
+        }
+        binderHealthContributor.map(SolaceBinderHealthContributor::getSolaceSessionHealthIndicator)
+                .filter(SessionHealthIndicator::hasNotSeenASessionYet)
+                .ifPresent(SessionHealthIndicator::up);
+        return sessionCacheEntry;
+    }
+
+    private static String sessionCacheKeyOf(JCSMPProperties jcsmpProperties) {
         try {
             ByteArrayOutputStream os = new ByteArrayOutputStream();
             Properties properties = jcsmpProperties.toProperties();
             properties.setProperty("jcsmp.CLIENT_NAME", "ignored"); // dont create a new connection if only the clientname changed
             properties.storeToXML(os, "cached");
             os.close();
-            String configAsString = os.toString();
-            SharedSession sharedSession = holdSharedSession(configAsString);
-            SessionCacheEntry sessionCacheEntry = connectOrGiveBack(configAsString, sharedSession, jcsmpProperties, binderHealthContributor, solaceSessionOAuth2TokenProvider);
-            synchronized (SESSION_CACHE) {
-                // A context that adopts a cached session needs the events too: whichever context connects first
-                // owns the session, and without this the others only ever learn that it was up once.
-                sharedSession.addSessionEventHandler(this, solaceSessionEventHandler);
-            }
-            binderHealthContributor.map(SolaceBinderHealthContributor::getSolaceSessionHealthIndicator)
-                    .filter(SessionHealthIndicator::hasNotSeenASessionYet)
-                    .ifPresent(SessionHealthIndicator::up);
-            return sessionCacheEntry;
-        } catch (Exception ex) {
+            return os.toString();
+        } catch (IOException ex) {
             throw new RuntimeException(ex);
         }
     }
@@ -185,18 +194,35 @@ public class JCSMPSessionConfiguration {
             if (jcsmpSession instanceof JCSMPBasicSession session && !session.isRequiredSettlementCapable(Set.of(ACCEPTED, FAILED, REJECTED))) {
                 log.warn("The connected Solace PubSub+ Broker is not compatible. It doesn't support message NACK capability. Consumer bindings will fail to start.");
             }
-        } catch (Exception e) {
-            binderHealthContributor.map(SolaceBinderHealthContributor::getSolaceSessionHealthIndicator)
-                    .ifPresent(sessionHealthIndicator -> sessionHealthIndicator.connectFailed(e));
-            if (context != null) {
-                context.destroy();
+        } catch (Exception connectFailure) {
+            if (causedByAnInterrupt(connectFailure)) {
+                IllegalStateException interruptedConnect = new IllegalStateException(
+                        INTERRUPTED_CONNECT.formatted(solaceJcsmpProperties.getStringProperty(JCSMPProperties.HOST)), connectFailure);
+                markDownAndDestroyContext(interruptedConnect, binderHealthContributor, context);
+                Thread.currentThread().interrupt();
+                throw interruptedConnect;
             }
-            throw new RuntimeException(e);
+            markDownAndDestroyContext(connectFailure, binderHealthContributor, context);
+            throw new RuntimeException(connectFailure);
         }
         SolaceEndpointProvisioner solaceEndpointProvisioner = new SolaceEndpointProvisioner(jcsmpSession, binderHealthContributor);
         JCSMPSessionProducerManager jcsmpSessionProducerManager = new JCSMPSessionProducerManager(jcsmpSession);
         JCSMPInboundTopicMessageMultiplexer jcsmpInboundTopicMessageMultiplexer = new JCSMPInboundTopicMessageMultiplexer(jcsmpSession);
         return new SessionCacheEntry(solaceJcsmpProperties, jcsmpSessionEventHandler, jcsmpSession, context, solaceEndpointProvisioner, jcsmpSessionProducerManager, jcsmpInboundTopicMessageMultiplexer, solaceSessionOAuth2TokenProviderValue);
+    }
+
+    private static boolean causedByAnInterrupt(Exception connectFailure) {
+        return ExceptionUtils.throwableOfType(connectFailure, InterruptedException.class) != null;
+    }
+
+    private static void markDownAndDestroyContext(Exception connectFailure,
+                                                  Optional<SolaceBinderHealthContributor> binderHealthContributor,
+                                                  Context context) {
+        binderHealthContributor.map(SolaceBinderHealthContributor::getSolaceSessionHealthIndicator)
+                .ifPresent(sessionHealthIndicator -> sessionHealthIndicator.connectFailed(connectFailure));
+        if (context != null) {
+            context.destroy();
+        }
     }
 
     private record SessionCacheEntry(JCSMPProperties jcsmpProperties, JCSMPSessionEventHandler jcsmpSessionEventHandler, JCSMPSession jcsmpSession, Context context, SolaceEndpointProvisioner solaceEndpointProvisioner, JCSMPSessionProducerManager jcsmpSessionProducerManager, JCSMPInboundTopicMessageMultiplexer jcsmpInboundTopicMessageMultiplexer, SolaceSessionOAuth2TokenProvider solaceSessionOAuth2TokenProvider) {
