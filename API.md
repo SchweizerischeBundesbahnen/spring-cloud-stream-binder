@@ -537,7 +537,7 @@ Until a JCSMP session has been connected, the connection health indicator report
 
 The following events cause the health indicator to report `DOWN`:
 
-*   **Initial connect failure**: The very first attempt to create and connect the JCSMP session fails, for example because the broker host cannot be resolved. The cause is reported in the `error` detail.
+*   **Initial connect failure**: The very first attempt to create and connect the JCSMP session fails, for example because the broker host cannot be resolved. The cause is reported in the `error` detail. A connect whose thread was interrupted, because the application was stopped while it started, reports an `IllegalStateException` saying that connecting was aborted, not a broker or network error.
 *   **Connection loss**: The TCP connection to the Solace broker is lost and all reconnection attempts have been exhausted.
 *   **Reconnecting**: The binder is actively attempting to reconnect to the broker (transitional state).
 *   **Provisioning failure**: Queue or endpoint provisioning fails during binding setup (e.g., insufficient permissions, broker-side errors).
