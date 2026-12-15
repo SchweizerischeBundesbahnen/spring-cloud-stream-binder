@@ -55,7 +55,7 @@ Here is how to include the spring cloud stream starter in your project using Gra
 
 ```groovy
 // Solace Spring Cloud Stream Binder
-implementation("ch.sbb:spring-cloud-stream-binder-solace:10.3.0")
+implementation("ch.sbb:spring-cloud-stream-binder-solace:10.3.1")
 ```
 
 #### Using it with Maven
@@ -65,7 +65,7 @@ implementation("ch.sbb:spring-cloud-stream-binder-solace:10.3.0")
 <dependency>
   <groupId>ch.sbb</groupId>
   <artifactId>spring-cloud-stream-binder-solace</artifactId>
-  <version>10.3.0</version>
+  <version>10.3.1</version>
 </dependency>
 ```
 
